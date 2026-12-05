@@ -152,14 +152,14 @@ def test_file_bigger_than_max():
         session.add(owner)
         session.flush()
 
-        no_size_file = VaultFile(
+        bigger_than_max = VaultFile(
             owner_id = owner.id,
             original_name = "orphan.txt",
             folder_path = "/",
             content = b"test",
             size_bytes = 5 * 1024 * 1024 + 1,
         )
-        session.add(no_size_file)
+        session.add(bigger_than_max)
         session.commit()
         assert False, "Error! a file with size greater than the maximum has been saved"
 
