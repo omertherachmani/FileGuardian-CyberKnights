@@ -5,6 +5,7 @@ import uuid
 #from file_operations import download_file
 #לפתוח הערה כשfile_operations עולה
 
+#tests for DB infrastructure
 def test_duplicate_username():
 
     session = SessionLocal()
@@ -152,14 +153,14 @@ def test_file_bigger_than_max():
         session.add(owner)
         session.flush()
 
-        bigger_than_max = VaultFile(
+        bigger_than_max_file = VaultFile(
             owner_id = owner.id,
             original_name = "orphan.txt",
             folder_path = "/",
             content = b"test",
             size_bytes = 5 * 1024 * 1024 + 1,
         )
-        session.add(bigger_than_max)
+        session.add(bigger_than_max_file)
         session.commit()
         assert False, "Error! a file with size greater than the maximum has been saved"
 
