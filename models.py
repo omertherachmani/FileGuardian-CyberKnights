@@ -51,7 +51,7 @@ class User(Base):
 
     files = relationship("VaultFile", back_populates="owner")
 
-    permissions = relationship("FilePermission", back_populates="user", cascade="all, delete-orphan")
+    permissions = relationship("FilePermission", back_populates="user")
 
 class FilePermission(Base):
 
