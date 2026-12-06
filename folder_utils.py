@@ -1,4 +1,3 @@
-
 def normalize_folder_path(path):
 
     if len(path) == 0:
@@ -18,7 +17,4 @@ def normalize_folder_path(path):
     result = "/".join(clean)
 
     return "/"+result+"/"
-
-
-
 
