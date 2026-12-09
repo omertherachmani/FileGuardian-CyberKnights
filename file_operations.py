@@ -1,4 +1,4 @@
-from models import *
+from models import VaultFile, FilePermission
 from pathlib import Path
 from folder_utils import normalize_folder_path
 from datetime import datetime
