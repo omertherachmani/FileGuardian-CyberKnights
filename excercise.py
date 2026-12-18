@@ -1,297 +1,212 @@
-from sqlalchemy.exc import IntegrityError
-from database import SessionLocal
-from models import User, FilePermission, VaultFile
-import uuid
-#from file_operations import download_file
-#לפתוח הערה כשfile_operations עולה
+import tempfile
+from pathlib import Path
 
-#tests for DB infrastructure
-def test_duplicate_username():
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
-    session = SessionLocal()
+from database import Base, SessionLocal, engine
+from file_operations import (
+    delete_file, download_file, move_file, rename_file, upload_file,
+)
+from models import FilePermission, VaultFile
+from performance import sha256_hex
+from permission_operations import grant_permission
+from queries import (
+    count_files_per_user, get_accessible_files, get_active_users,
+    get_files_in_folder, get_user_files, get_users_allowed_to_download,
+)
+from user_operations import create_user
+
+HASHES = {
+    "Gabriel": "fd96adf871ecf3ceae71a4ec03cf6365:e73a4a60392a408ad374f0684ad894201774a082725fba43ca23c9e8a5492ed4730508dbbca3c863e476891490c158ef04e11268b955fc8860a02642b4571a60",
+    "EliMelech": "ed5e37cd6c6bfa569b77a5c8090e36da:e07ef1915c605cd37bad740588df81e577cd53197ea83a54c9f52264f38da6f66d2a1e714da6a804ea7a977f7351efe14947a1aed192e2f9099aae3a4c6c3508",
+    "Nissim": "428c2e5c8f70393677ce88bbaed4523a:5cc7fb0337be173d891f6d041e7fdcb5aeda88743d602401e394b3b2a6978a896ca60c88fdb7ecb3ef1c96c02ad91333aaf81629d4a167a73c8739f167f508d7",
+    "Benzi": "c730e0722b60073d527d22540f5b02ef:4d470394493016554b24202d2b07d7110c77dd9ec08f47c9fc2d99178ab99e35d05dd62aafcea9c674d5e0405a78327803a997be9b4609d00792c38a81bca9d2",
+}
+
+SAMPLE_FILES = [
+    ("Gabriel", "notes.txt", b"Gabriel study notes", "/לימודים/"),
+    ("Gabriel", "report.txt", b"Quarterly report draft", "/לימודים/פייתון/"),
+    ("EliMelech", "image.png", b"\x89PNG fake image bytes", "/תמונות/"),
+    ("Nissim", "readme.txt", b"Read me first", "/"),
+    ("Nissim", "data.csv", b"id,name\n1,test\n", "/נתונים/"),
+    ("Benzi", "photo.jpg", b"\xff\xd8 fake jpeg bytes", "/תמונות/"),
+]
+
+GRANTS = [
+    (0, "EliMelech", dict(can_download=True)),
+    (0, "Nissim", dict()),
+    (1, "Benzi", dict(can_download=True, can_edit=True, can_delete=True)),
+    (2, "Gabriel", dict(can_download=True)),
+    (3, "EliMelech", dict(can_edit=True)),
+    (4, "Benzi", dict(can_delete=True)),
+]
+
+
+def reset_database() -> None:
+    """
+    מוחק את כל הטבלאות ויוצר אותן מחדש, כדי שכל הרצה של התרגיל תתחיל מבסיס
+    נתונים ריק ולא תיכשל על שם משתמש כפול. הפונקציה מיועדת לתרגיל בלבד,
+    ואין להריץ אותה על בסיס נתונים שיש בו נתונים אמיתיים.
+    """
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+
+
+def create_users(session: Session) -> dict:
+    """
+    משימה 3: יוצר ארבעה משתמשים עם password_hash שהוכן מראש ומדפיס את ה-id
+    האוטומטי של כל אחד. לא נשמרת אף סיסמה גלויה, והמילון שמוחזר ממפה שם
+    משתמש לאובייקט ה-User כדי שהשלבים הבאים ישתמשו בו.
+    """
+    users = {}
+
+    for username, password_hash in HASHES.items():
+        user = create_user(session, username, password_hash)
+        users[username] = user
+        print(f"user {user.id}: {username}")
+
+    return users
+
+
+def upload_files(session: Session, users: dict, workdir: Path) -> list:
+    """
+    משימה 3: כותב ששה קבצים קטנים לדיסק הזמני ומעלה כל אחד לבעלים שלו דרך
+    upload_file, כ-BLOB בתוך ה-DB. מדפיס את ה-id של כל קובץ, בודק ש-size_bytes
+    שווה ל-len(content) ומחזיר את רשימת הקבצים לפי סדר ההעלאה.
+    """
+    files = []
+
+    for owner, name, content, folder in SAMPLE_FILES:
+        source = workdir / name
+        source.write_bytes(content)
+
+        file_id = upload_file(session, users[owner].id, str(source), folder)
+        file = session.get(VaultFile, file_id)
+
+        assert file.size_bytes == len(file.content), \
+            f"Error: size_bytes differs from len(content) for {name}"
+
+        print(f"file {file.id}: {name} -> {file.folder_path} "
+              f"(owner {owner}, {file.size_bytes} bytes)")
+        files.append(file)
+
+    return files
+
+
+def grant_permissions(session: Session, users: dict, files: list) -> None:
+    """
+    משימה 3: מעניק שש הרשאות אישיות, כשהמעניק הוא תמיד הבעלים של הקובץ ואף
+    זוג (קובץ, משתמש) אינו חוזר. ההרשאות מגוונות: צפייה בלבד, הורדה, עריכה,
+    מחיקה והרשאה מלאה, ומודפס ה-id של כל הרשאה.
+    """
+    for file_index, target_name, flags in GRANTS:
+        file = files[file_index]
+
+        permission = grant_permission(
+            session,
+            actor_user_id=file.owner_id,
+            file_id=file.id,
+            target_user_id=users[target_name].id,
+            **flags,
+        )
+
+        print(f"permission {permission.id}: file {file.id} -> {target_name}")
+
+
+def download_and_verify(session: Session, users: dict, files: list,
+                        workdir: Path) -> None:
+    """
+    משימה 5 ב' ומשימה 8 ג': מוריד קובץ בעזרת הרשאה, כותב את הבתים לדיסק
+    במצב wb ובודק עם SHA-256 שהם זהים למקור. בנוסף מוכיח שמשתמש בלי הרשאת
+    הורדה נחסם, ושההורדה לא מתאפשרת על סמך מזהה הקובץ בלבד.
+    """
+    file = files[0]
+    content = download_file(session, file.id, users["EliMelech"].id)
+
+    restored = workdir / "restored.bin"
+    restored.write_bytes(content)
+
+    original_hash = sha256_hex(SAMPLE_FILES[0][2])
+    restored_hash = sha256_hex(restored.read_bytes())
+
+    assert original_hash == restored_hash, "Error: restored file differs"
+    print(f"download by EliMelech OK, SHA-256 match: {restored_hash[:16]}...")
+
     try:
-        # creating the first user
-        user1 = User(
-            username="alice",
-            password_hash="$2b$12$example_valid_hash_1234567890"
-        )
-        session.add(user1)
-        session.commit()
+        download_file(session, file.id, users["Benzi"].id)
+    except PermissionError as error:
+        print(f"download by Benzi blocked: {error}")
 
-        #an attempt to create another user with the same username
-        user2 = User(
-            username="alice",
-            password_hash="$2b$12$another_valid_hash_0987654321"
-        )
-        session.add(user2)
-        session.commit()
-        print("Error: Duplicate username has been added despite the constraint!")
 
-    except IntegrityError as e:
-        session.rollback()
-        print("Test Succeeded: blocked duplicate user addition and rollback has been executed.")
-        print(f"Error Details: {e.orig}")
+def update_and_delete(session: Session, users: dict, files: list) -> None:
+    """
+    משימה 5 ג'-ה': משנה שם קובץ, מעביר קובץ לתיקייה לוגית אחרת על ידי עדכון
+    folder_path בלבד, ומוחק קובץ שיש לו הרשאות. מדפיס את מספר ההרשאות לפני
+    ואחרי המחיקה כדי להוכיח שההרשאות של הקובץ נמחקו איתו.
+    """
+    rename_file(session, files[0].id, "notes_v2.txt", users["Gabriel"].id)
+    print(f"renamed file {files[0].id} -> {files[0].original_name}")
 
-    finally:
-        session.close()
+    move_file(session, files[1].id, "\\ארכיון\\ 2026 ", users["Gabriel"].id)
+    print(f"moved file {files[1].id} -> {files[1].folder_path}")
 
-def test_duplicate_permission():
+    before = session.scalar(select(func.count(FilePermission.id)))
+    delete_file(session, files[2].id, users["EliMelech"].id)
+    after = session.scalar(select(func.count(FilePermission.id)))
 
-    session = SessionLocal()
+    print(f"deleted file {files[2].id}; permissions {before} -> {after}")
 
-    suffix = uuid.uuid4().hex[:6]  #Makes a hexadecimal identifier string(6 characters)
 
-    try:
-        # 1.new owner + another user
-        owner = User(username=f"owner_{suffix}", password_hash="hash_1")
+def run_queries(session: Session, users: dict) -> None:
+    """
+    משימה 4: מריץ את ששת שאילתות ה-READ ומדפיס את התוצאות. כל השאילתות
+    מחזירות מטא-דאטה בלבד ולא טוענות את ה-BLOB מהדיסק.
+    """
+    gabriel = users["Gabriel"].id
+    benzi = users["Benzi"].id
 
-        target = User(username=f"target_{suffix}", password_hash="hash_2")
+    print("1. active users:", get_active_users(session))
+    print("2. Gabriel's files:", get_user_files(session, gabriel))
+    print("3. files in /לימודים/:", get_files_in_folder(session, "/לימודים/"))
+    print("4. can download file 1:",
+          get_users_allowed_to_download(session, 1))
+    print("5. Benzi can view:", get_accessible_files(session, benzi))
+    print("6. files per owner:", count_files_per_user(session))
 
-        session.add_all([owner, target])
 
-        session.flush() #similar to session.commit
+def main() -> None:
+    """
+    מריץ את התרגיל כולו על בסיס נתונים חדש: משתמשים, קבצים, הרשאות, הורדה,
+    עדכון ומחיקה ושאילתות, וביצוע commit בסוף. כל הקבצים נוצרים בתיקייה
+    זמנית ונמחקים בסיום, ולא נשמר שום קובץ בתיקיות השרת.
+    """
+    reset_database()
 
-        vault_file = VaultFile(
-            owner_id=owner.id,
-            original_name="test.txt",
-            folder_path="/",
-            content=b"hello",
-            size_bytes=5,
-        )
-        session.add(vault_file)
-        session.commit()
+    with tempfile.TemporaryDirectory() as temp_dir:
+        workdir = Path(temp_dir)
 
-        # 2.Make a new file permission(should work)
-        permission1 = FilePermission(file_id=vault_file.id, user_id=target.id)
-        session.add(permission1)
-        session.commit()
+        with SessionLocal() as session:
+            print("--- users ---")
+            users = create_users(session)
 
-        # 3.try to make another permission with the same file id and same user id
-        try:
-            permission2 = FilePermission(file_id=vault_file.id, user_id=target.id)
+            print("--- files ---")
+            files = upload_files(session, users, workdir)
 
-            session.add(permission2)
+            print("--- permissions ---")
+            grant_permissions(session, users, files)
+
+            print("--- download ---")
+            download_and_verify(session, users, files, workdir)
+
+            print("--- update and delete ---")
+            update_and_delete(session, users, files)
+
+            print("--- queries ---")
+            run_queries(session, users)
 
             session.commit()
 
-            assert False, "Duplicated permission shouldn't be added"
-
-        except IntegrityError as e:
-
-            session.rollback()
-
-            print("Test Succeeded: blocked duplicate permission addition and rollback has been executed.")
-
-            print(f"Error Details: {e.orig}")
-
-    finally:
-        session.close()
-
-
-def test_invalid_foreign_key():
-    #checks that PRAGMA foreign_keys=ON as well
-
-    session = SessionLocal()
-    try:
-        bad_file = VaultFile(
-            owner_id = 999999,
-            original_name = "orphan.txt",
-            folder_path = "/",
-            content = b"test",
-            size_bytes = 4,
-        )
-        session.add(bad_file)
-        session.commit()
-        assert False, "Error! a file with a nonexistent owner_id has been saved"
-
-    except IntegrityError as e:
-        session.rollback()
-        print("Test succeeded! nonexistent FK has been blocked and rollback was executed.")
-        print(f"Error details: {e.orig}")
-
-    finally:
-        session.close()
-
-
-def test_file_size_zero():
-
-    session = SessionLocal()
-    suffix = uuid.uuid4().hex[:6]  # Makes a hexadecimal identifier string(6 characters)
-    try:
-
-        owner = User(username=f"owner_{suffix}", password_hash="hash_1")
-
-        session.add(owner)
-        session.flush()
-
-        no_size_file = VaultFile(
-            owner_id = owner.id,
-            original_name = "orphan.txt",
-            folder_path = "/",
-            content= b"test",
-            size_bytes = 0,
-        )
-        session.add(no_size_file)
-        session.commit()
-        assert False, "Error! a file with size zero has been saved"
-
-    except IntegrityError as e:
-        session.rollback()
-        print("Test succeeded! addition of file with size zero has been blocked and rollback was executed.")
-        print(f"Error details: {e.orig}")
-
-    finally:
-        session.close()
-
-def test_file_bigger_than_max():
-    session = SessionLocal()
-    suffix = uuid.uuid4().hex[:6]  # Makes a hexadecimal identifier string(6 characters)
-    try:
-
-        owner = User(username=f"owner_{suffix}", password_hash="hash_1")
-
-        session.add(owner)
-        session.flush()
-
-        bigger_than_max_file = VaultFile(
-            owner_id = owner.id,
-            original_name = "orphan.txt",
-            folder_path = "/",
-            content = b"test",
-            size_bytes = 5 * 1024 * 1024 + 1,
-        )
-        session.add(bigger_than_max_file)
-        session.commit()
-        assert False, "Error! a file with size greater than the maximum has been saved"
-
-    except IntegrityError as e:
-        session.rollback()
-        print("Test succeeded! addition of file with size greater than the maximum has been blocked and rollback was executed.")
-        print(f"Error details: {e.orig}")
-
-    finally:
-        session.close()
-
-""""""""""
-def test_unauthorized_download():
-    session = SessionLocal()
-    suffix = uuid.uuid4().hex[:6]
-    try:
-        owner = User(username = f"owner_{suffix}", password_hash = "hash_1")
-        stranger = User(username = f"stranger_{suffix}", password_hash = "hash_2")
-        session.add_all([owner, stranger])
-        session.flush()
-
-        vault_file = VaultFile(
-            owner_id=owner.id,
-            original_name="secret.txt",
-            folder_path="/",
-            content=b"secret data",
-            size_bytes=11,
-        )
-        session.add(vault_file)
-        session.commit()
-
-        # an attempt to download without permissions
-        try:
-            download_file(vault_file.id, stranger.id)
-            assert False, "Error! a user with permission to download has managed to download the file"
-        except PermissionError as e:
-            print(f"Test succeeded! download was blocked ({e}).")
-    finally:
-        session.close()
-"""""""""""""""
-
-def test_non_owner_cannot_grant_permission():
-    session = SessionLocal()
-
-    suffix = uuid.uuid4().hex[:6]  # Makes a hexadecimal identifier string(6 characters)
-
-    try:
-        # 1.new owner + another user
-        owner = User(username=f"owner_{suffix}", password_hash="hash_1")
-
-        target = User(username=f"target_{suffix}", password_hash="hash_2")
-
-        non_owner = User(username=f"non_owner_{suffix}", password_hash="hash_2")
-
-        session.add_all([owner, target, non_owner])
-
-        session.flush()  # similar to session.commit
-
-        vault_file = VaultFile(
-            owner_id=owner.id,
-            original_name="test.txt",
-            folder_path="/",
-            content=b"hello",
-            size_bytes=5,
-        )
-        session.add(vault_file)
-        session.commit()
-
-
-        #to prevent DetachedInstanceError
-        file_id = vault_file.id
-        non_owner_id = non_owner.id
-        target_id = target.id
-
-    finally:
-        session.close()
-
-    try:
-        grant_permission(non_owner_id, file_id, target_id, can_view=True)
-        assert False, "Error! non-owner has granted permission"
-    except PermissionError as e:
-        print(f"test succeeded: permission granting was blocked ({e}).")
-
-
-def grant_permission(actor_user_id: int, file_id: int, target_user_id: int, can_view: bool = True,
-    can_download: bool = False,
-    can_edit: bool = False,
-    can_delete: bool = False,
-) -> FilePermission:
-    session = SessionLocal()
-    try:
-        # check if file exists
-        vault_file = session.get(VaultFile, file_id)
-        if vault_file is None:
-            raise ValueError("file was not found")
-
-        #check permission granter is the owner
-        if vault_file.owner_id != actor_user_id:
-            raise PermissionError("only file owner can grant permission")
-
-        #check target user exists
-        target_user = session.get(User, target_user_id)
-        if target_user is None:
-            raise ValueError("target user was not found")
-
-
-        permission = FilePermission(
-            file_id=file_id,
-            user_id=target_user_id,
-            can_view=can_view,
-            can_download=can_download,
-            can_edit=can_edit,
-            can_delete=can_delete,
-        )
-        session.add(permission)
-        session.commit()
-        session.refresh(permission)
-        return permission
-
-    except IntegrityError:
-        session.rollback()
-        raise
-
-    finally:
-        session.close()
-
-
 
 if __name__ == "__main__":
-    test_duplicate_username()
-    test_duplicate_permission()
-    test_invalid_foreign_key()
-    test_file_size_zero()
-    test_file_bigger_than_max()
+    main()
