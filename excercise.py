@@ -2,7 +2,6 @@ import tempfile
 from pathlib import Path
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
 
 from database import Base, SessionLocal, engine
 from file_operations import (
@@ -43,167 +42,75 @@ GRANTS = [
 ]
 
 
-def reset_database() -> None:
-    """
-    מוחק את כל הטבלאות ויוצר אותן מחדש, כדי שכל הרצה של התרגיל תתחיל מבסיס
-    נתונים ריק ולא תיכשל על שם משתמש כפול. הפונקציה מיועדת לתרגיל בלבד,
-    ואין להריץ אותה על בסיס נתונים שיש בו נתונים אמיתיים.
-    """
+def main():
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
 
-
-def create_users(session: Session) -> dict:
-    """
-    משימה 3: יוצר ארבעה משתמשים עם password_hash שהוכן מראש ומדפיס את ה-id
-    האוטומטי של כל אחד. לא נשמרת אף סיסמה גלויה, והמילון שמוחזר ממפה שם
-    משתמש לאובייקט ה-User כדי שהשלבים הבאים ישתמשו בו.
-    """
-    users = {}
-
-    for username, password_hash in HASHES.items():
-        user = create_user(session, username, password_hash)
-        users[username] = user
-        print(f"user {user.id}: {username}")
-
-    return users
-
-
-def upload_files(session: Session, users: dict, workdir: Path) -> list:
-    """
-    משימה 3: כותב ששה קבצים קטנים לדיסק הזמני ומעלה כל אחד לבעלים שלו דרך
-    upload_file, כ-BLOB בתוך ה-DB. מדפיס את ה-id של כל קובץ, בודק ש-size_bytes
-    שווה ל-len(content) ומחזיר את רשימת הקבצים לפי סדר ההעלאה.
-    """
-    files = []
-
-    for owner, name, content, folder in SAMPLE_FILES:
-        source = workdir / name
-        source.write_bytes(content)
-
-        file_id = upload_file(session, users[owner].id, str(source), folder)
-        file = session.get(VaultFile, file_id)
-
-        assert file.size_bytes == len(file.content), \
-            f"Error: size_bytes differs from len(content) for {name}"
-
-        print(f"file {file.id}: {name} -> {file.folder_path} "
-              f"(owner {owner}, {file.size_bytes} bytes)")
-        files.append(file)
-
-    return files
-
-
-def grant_permissions(session: Session, users: dict, files: list) -> None:
-    """
-    משימה 3: מעניק שש הרשאות אישיות, כשהמעניק הוא תמיד הבעלים של הקובץ ואף
-    זוג (קובץ, משתמש) אינו חוזר. ההרשאות מגוונות: צפייה בלבד, הורדה, עריכה,
-    מחיקה והרשאה מלאה, ומודפס ה-id של כל הרשאה.
-    """
-    for file_index, target_name, flags in GRANTS:
-        file = files[file_index]
-
-        permission = grant_permission(
-            session,
-            actor_user_id=file.owner_id,
-            file_id=file.id,
-            target_user_id=users[target_name].id,
-            **flags,
-        )
-
-        print(f"permission {permission.id}: file {file.id} -> {target_name}")
-
-
-def download_and_verify(session: Session, users: dict, files: list,
-                        workdir: Path) -> None:
-    """
-    משימה 5 ב' ומשימה 8 ג': מוריד קובץ בעזרת הרשאה, כותב את הבתים לדיסק
-    במצב wb ובודק עם SHA-256 שהם זהים למקור. בנוסף מוכיח שמשתמש בלי הרשאת
-    הורדה נחסם, ושההורדה לא מתאפשרת על סמך מזהה הקובץ בלבד.
-    """
-    file = files[0]
-    content = download_file(session, file.id, users["EliMelech"].id)
-
-    restored = workdir / "restored.bin"
-    restored.write_bytes(content)
-
-    original_hash = sha256_hex(SAMPLE_FILES[0][2])
-    restored_hash = sha256_hex(restored.read_bytes())
-
-    assert original_hash == restored_hash, "Error: restored file differs"
-    print(f"download by EliMelech OK, SHA-256 match: {restored_hash[:16]}...")
-
-    try:
-        download_file(session, file.id, users["Benzi"].id)
-    except PermissionError as error:
-        print(f"download by Benzi blocked: {error}")
-
-
-def update_and_delete(session: Session, users: dict, files: list) -> None:
-    """
-    משימה 5 ג'-ה': משנה שם קובץ, מעביר קובץ לתיקייה לוגית אחרת על ידי עדכון
-    folder_path בלבד, ומוחק קובץ שיש לו הרשאות. מדפיס את מספר ההרשאות לפני
-    ואחרי המחיקה כדי להוכיח שההרשאות של הקובץ נמחקו איתו.
-    """
-    rename_file(session, files[0].id, "notes_v2.txt", users["Gabriel"].id)
-    print(f"renamed file {files[0].id} -> {files[0].original_name}")
-
-    move_file(session, files[1].id, "\\ארכיון\\ 2026 ", users["Gabriel"].id)
-    print(f"moved file {files[1].id} -> {files[1].folder_path}")
-
-    before = session.scalar(select(func.count(FilePermission.id)))
-    delete_file(session, files[2].id, users["EliMelech"].id)
-    after = session.scalar(select(func.count(FilePermission.id)))
-
-    print(f"deleted file {files[2].id}; permissions {before} -> {after}")
-
-
-def run_queries(session: Session, users: dict) -> None:
-    """
-    משימה 4: מריץ את ששת שאילתות ה-READ ומדפיס את התוצאות. כל השאילתות
-    מחזירות מטא-דאטה בלבד ולא טוענות את ה-BLOB מהדיסק.
-    """
-    gabriel = users["Gabriel"].id
-    benzi = users["Benzi"].id
-
-    print("1. active users:", get_active_users(session))
-    print("2. Gabriel's files:", get_user_files(session, gabriel))
-    print("3. files in /לימודים/:", get_files_in_folder(session, "/לימודים/"))
-    print("4. can download file 1:",
-          get_users_allowed_to_download(session, 1))
-    print("5. Benzi can view:", get_accessible_files(session, benzi))
-    print("6. files per owner:", count_files_per_user(session))
-
-
-def main() -> None:
-    """
-    מריץ את התרגיל כולו על בסיס נתונים חדש: משתמשים, קבצים, הרשאות, הורדה,
-    עדכון ומחיקה ושאילתות, וביצוע commit בסוף. כל הקבצים נוצרים בתיקייה
-    זמנית ונמחקים בסיום, ולא נשמר שום קובץ בתיקיות השרת.
-    """
-    reset_database()
-
     with tempfile.TemporaryDirectory() as temp_dir:
-        workdir = Path(temp_dir)
+        folder = Path(temp_dir)
 
         with SessionLocal() as session:
             print("--- users ---")
-            users = create_users(session)
+            users = {}
+            for username, password_hash in HASHES.items():
+                user = create_user(session, username, password_hash)
+                users[username] = user
+                print(f"user {user.id}: {username}")
 
             print("--- files ---")
-            files = upload_files(session, users, workdir)
+            files = []
+            for owner, name, content, folder_path in SAMPLE_FILES:
+                source = folder / name
+                source.write_bytes(content)
+                file_id = upload_file(session, users[owner].id, str(source),
+                                      folder_path)
+                file = session.get(VaultFile, file_id)
+                assert file.size_bytes == len(file.content)
+                print(f"file {file.id}: {name}, {file.folder_path}, "
+                      f"{file.size_bytes} bytes")
+                files.append(file)
 
             print("--- permissions ---")
-            grant_permissions(session, users, files)
+            for file_index, target_name, flags in GRANTS:
+                file = files[file_index]
+                permission = grant_permission(
+                    session, file.owner_id, file.id,
+                    users[target_name].id, **flags)
+                print(f"permission {permission.id}: file {file.id} "
+                      f"-> {target_name}")
 
             print("--- download ---")
-            download_and_verify(session, users, files, workdir)
+            content = download_file(session, files[0].id,
+                                    users["EliMelech"].id)
+            assert sha256_hex(content) == sha256_hex(SAMPLE_FILES[0][2])
+            print("download OK, sha256 match")
 
-            print("--- update and delete ---")
-            update_and_delete(session, users, files)
+            try:
+                download_file(session, files[0].id, users["Benzi"].id)
+            except PermissionError as error:
+                print("blocked:", error)
+
+            print("--- rename, move, delete ---")
+            rename_file(session, files[0].id, "notes_v2.txt",
+                        users["Gabriel"].id)
+            print("renamed to", files[0].original_name)
+
+            move_file(session, files[1].id, "\\ארכיון\\ 2026 ",
+                      users["Gabriel"].id)
+            print("moved to", files[1].folder_path)
+
+            before = session.scalar(select(func.count(FilePermission.id)))
+            delete_file(session, files[2].id, users["EliMelech"].id)
+            after = session.scalar(select(func.count(FilePermission.id)))
+            print(f"deleted file, permissions {before} -> {after}")
 
             print("--- queries ---")
-            run_queries(session, users)
+            print("1.", get_active_users(session))
+            print("2.", get_user_files(session, users["Gabriel"].id))
+            print("3.", get_files_in_folder(session, "/לימודים/"))
+            print("4.", get_users_allowed_to_download(session, 1))
+            print("5.", get_accessible_files(session, users["Benzi"].id))
+            print("6.", count_files_per_user(session))
 
             session.commit()
 
