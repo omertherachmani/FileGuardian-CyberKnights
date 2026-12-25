@@ -9,7 +9,7 @@ MAX_SIZE = 5 * 1024 * 1024
 def upload_file(session, owner_id, source_path, folder_path="/"):
     normalized_folder_path = normalize_folder_path(folder_path)
     source = Path(source_path)
-    if source.is_file():
+    if not source.is_file():
         raise FileNotFoundError("File not found")
     raw = source.read_bytes()
 
@@ -87,5 +87,3 @@ def delete_file(session,file_id,actor_user_id):
 
     session.delete(file)
     session.flush()
-
-
