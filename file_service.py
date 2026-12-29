@@ -89,6 +89,10 @@ def delete_file(actor_user_id: int, file_id: int, session) -> None:
 
 
 def rename_file(actor_user_id: int, new_file_name: str, file_id: int, session) -> None:
+
+    if not new_file_name.strip():
+        raise ValueError("Invalid new file name")
+
     file = get_file_by_id(session, file_id)
     if not file:
         raise FileNotFoundError("File not found")
