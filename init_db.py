@@ -1,4 +1,11 @@
-from models import VaultFile, FilePermission, User
-from database import engine, Base
+from database import Base, engine
+from models import FilePermission, User, VaultFile
 
-Base.metadata.create_all(engine)
+
+def init_db() -> None:
+    Base.metadata.create_all(engine)
+    print("vault.db ready")
+
+
+if __name__ == "__main__":
+    init_db()
