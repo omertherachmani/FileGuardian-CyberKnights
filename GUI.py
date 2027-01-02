@@ -1,393 +1,386 @@
-import socket
+import tempfile
 from threading import Lock
 
 import gradio as gr
 
 from network_client import NetworkClient
-from protocol import Protocol, ProtocolMessage, ProtocolError
+from protocol import Protocol, ProtocolError, ProtocolMessage
+
+PERMISSIONS = {"Download": "can_download", "Edit": "can_edit", "Delete": "can_delete"}
 
 
 class GradioClientUI:
     """
-    ממשק Gradio רב-משתמשים ללקוח הרשת.
-
-    כל session בדפדפן (לשונית) מקבל NetworkClient משלו, ולכן שתי לשוניות
-    הן שני חיבורי TCP עצמאיים לשרת. המילון __clients ממפה בין מזהה ה-session
-    (request.session_hash) ללקוח שלו, והוא מוגן ב-Lock כי כמה callbacks
-    רצים במקביל.
-
-    ההיסטוריה נשמרת ברכיב ה-Chatbot בפורמט של רשימת הודעות:
-    [{"role": "user" / "assistant", "content": "..."}].
-    כל callback מחזיר רשימה של עדכוני רכיבים, בסדר הרכיבים שמוגדר ב-__build
-    (chatbot, status, ip, port, connect, disconnect, command, data, send).
+    ממשק Gradio לכספת (משימה 9). לכל לשונית בדפדפן יש NetworkClient משלה, וכל
+    פעולה נשלחת לשרת, שבודק את הזהות וההרשאות.
     """
-
-
-    DEFAULT_COMMAND = "ECHO"
-    ROLE_USER = "user"
-    ROLE_ASSISTANT = "assistant"
-    STATUS_CONNECTED = "Connected to {}:{}"
-    STATUS_DISCONNECTED = "Disconnected"
-
-
-    def __init__(self, ip: str = NetworkClient.DEFAULT_IP, port: int = NetworkClient.DEFAULT_PORT) -> None:
+    def __init__(self, ip=NetworkClient.DEFAULT_IP, port=NetworkClient.DEFAULT_PORT):
         """
-        שומר את כתובת ברירת המחדל, יוצר את מילון הלקוחות והמנעול ובונה את ה-UI.
-
-        :param ip: כתובת השרת שתופיע כברירת מחדל בשדה
-        :param port: הפורט שיופיע כברירת מחדל בשדה
+        שומרת את כתובת השרת, יוצרת את מילון החיבורים ואת ה-lock ובונה את המסך.
         """
-
-        self.__clients: dict = {}
+        self.__clients = {}  # חיבור נפרד לכל לשונית בדפדפן
         self.__lock = Lock()
-        self.__default_ip = ip
-        self.__default_port = port
-        self.demo: gr.Blocks = self.__build()
+        self.__address = (ip, port)
+        self.demo = self.__build()
 
-
-    def launch(self, **kwargs) -> None:
+    def launch(self, **kwargs):
         """
-        מפעיל את ממשק Gradio.
-
-        :param kwargs: הפרמטרים של Blocks.launch, למשל server_port=7860 או share=True
+        מפעילה את שרת ה-Gradio.
         """
-
         self.demo.launch(**kwargs)
 
-
-    def __build(self) -> gr.Blocks:
+    # ---------- תקשורת ----------
+    def __send(self, request, action, data=None, content=None):
         """
-        בונה את רכיבי התצוגה ומחבר אליהם את ה-callbacks.
-
-        :return: ממשק ה-Gradio המוכן
+        שולחת בקשה לשרת בחיבור של הלשונית ומחזירה את התשובה. תקלת תקשורת
+        מוחזרת כהודעת שגיאה עם הקוד CONNECTION.
         """
+        try:
+            with self.__lock:
+                client = self.__clients.get(request.session_hash)
+                if client is None or not client.connected:
+                    client = NetworkClient(*self.__address)
+                    self.__clients[request.session_hash] = client
+            return client.request(ProtocolMessage.request(action, data, content))
+        except (OSError, ProtocolError, ValueError) as e:
+            return ProtocolMessage.error("CONNECTION", f"Connection error: {e}")
 
-        with gr.Blocks(title="Network Client") as demo:
-            gr.Markdown("# Network Client")
-
-            with gr.Row():
-                ip_input = gr.Textbox(label="Server IP", value=self.__default_ip, scale=2)
-                port_input = gr.Number(label="Port", value=self.__default_port, scale=1, precision=0)
-
-            with gr.Row():
-                connect_btn = gr.Button("Connect", variant="primary")
-                disconnect_btn = gr.Button("Disconnect", variant="stop", interactive=False)
-
-            status_box = gr.Textbox(label="Status", value=self.STATUS_DISCONNECTED, interactive=False)
-
-            gr.Markdown("---")
-
-            with gr.Row():
-                command_dropdown = gr.Dropdown(label="Command", choices=Protocol.COMMANDS,
-                                               value=self.DEFAULT_COMMAND, interactive=False)
-                data_input = gr.Textbox(label="Data (if required)", interactive=False, scale=2,
-                                        visible=self.DEFAULT_COMMAND in Protocol.COMMANDS_WITH_DATA)
-
-            send_btn = gr.Button("Send", variant="secondary", interactive=False)
-
-            gr.Markdown("### Requests and Replies History")
-            chatbot = gr.Chatbot(label="Chat History", height=300)
-            clear_btn = gr.Button("Clear log")
-
-            # הסדר כאן חייב להתאים לסדר הרשימה ש-__view מחזירה
-            outputs = [chatbot, status_box, ip_input, port_input, connect_btn,
-                       disconnect_btn, command_dropdown, data_input, send_btn]
-
-            # concurrency_limit=None: ברירת המחדל של Gradio מריצה callback אחד בכל פעם
-            # לכל המשתמשים, ואז לקוח שממתין לתשובה מהשרת היה מעכב את הלקוחות האחרים
-            connect_btn.click(self.__connect,
-                              inputs=[ip_input, port_input, command_dropdown, chatbot],
-                              outputs=outputs, concurrency_limit=None)
-
-            disconnect_btn.click(self.__disconnect,
-                                 inputs=[command_dropdown, chatbot],
-                                 outputs=outputs, concurrency_limit=None)
-
-            send_btn.click(self.__send,
-                           inputs=[command_dropdown, data_input, chatbot],
-                           outputs=outputs, concurrency_limit=None)
-
-            command_dropdown.change(self.__on_command_change, inputs=command_dropdown, outputs=data_input)
-
-            clear_btn.click(lambda: [], inputs=None, outputs=chatbot)
-
-            # ניקוי חיבור כשהלשונית נסגרת או מתרעננת בלי לחיצה על Disconnect
-            demo.unload(self.__on_unload)
-
-        return demo
-
-
-    def __get_client(self, request: gr.Request) -> NetworkClient:
+    def __close(self, request: gr.Request):
         """
-        מאתר את הלקוח של ה-session הנוכחי.
-
-        :param request: בקשת Gradio (נותנת את מזהה ה-session)
-        :return: ה-NetworkClient של ה-session, או None אם אין לו חיבור
+        סוגרת ומסירה את החיבור של הלשונית.
         """
-
-        with self.__lock:
-            return self.__clients.get(request.session_hash)
-
-
-    def __remove_client(self, request: gr.Request) -> None:
-        """
-        מסיר את הלקוח של ה-session מהמילון וסוגר אותו.
-        ה-close מתבצע מחוץ ל-Lock כדי לא לחסום callbacks של sessions אחרים.
-        בטוחה לקריאה גם אם אין ל-session לקוח.
-
-        :param request: בקשת Gradio (נותנת את מזהה ה-session)
-        """
-
         with self.__lock:
             client = self.__clients.pop(request.session_hash, None)
-
-        if client is not None:
+        if client:
             client.close()
 
-
-    def __on_unload(self, request: gr.Request) -> None:
+    # ---------- רענון המסך ----------
+    def __view(self, request, message=""):
         """
-        נקרא כש-session מסתיים (סגירת לשונית או רענון): סוגר את החיבור שלו.
-
-        :param request: בקשת Gradio (נותנת את מזהה ה-session)
+        טוענת מחדש את הקבצים שלי ואת הקבצים המשותפים ומנקה את הבחירה.
         """
+        mine = self.__send(request, "LIST_MY_FILES")
+        shared = self.__send(request, "LIST_SHARED_FILES")
+        my_rows = []
+        shared_rows = []
+        choices = []
 
-        self.__remove_client(request)
+        for f in mine.data.get("files", []):
+            my_rows.append([f["file_id"], f["original_name"], f["folder_path"], f["size_bytes"]])
+            label = f'{f["original_name"]} ({f["file_id"]})'
+            choices.append((label, f["file_id"]))
 
+        for f in shared.data.get("files", []):
+            allowed = self.__permission_names(f)
+            shared_rows.append([f["file_id"], f["original_name"], f["owner_username"], allowed])
+            label = f'{f["original_name"]} ({f["file_id"]})'
+            choices.append((label, f["file_id"]))
 
-    def __view(self, history: list, client: NetworkClient, command: str, clear_data: bool) -> list:
+        if not message and mine.status == "error":
+            message = mine.message
+
+        if not message and shared.status == "error":
+            message = shared.message
+
+        # טבלה ריקה מקבלת None
+        if not my_rows:
+            my_rows = None
+        if not shared_rows:
+            shared_rows = None
+
+        return (message, gr.update(value=my_rows), gr.update(value=shared_rows),
+                gr.update(choices=choices, value=None), gr.update(value=None), None)
+
+    def __permission_names(self, item):
         """
-        בונה את עדכוני כל הרכיבים לפי מצב החיבור.
-
-        :param history: היסטוריית ההודעות להצגה
-        :param client: הלקוח של ה-session, או None אם אין חיבור
-        :param command: הפקודה שנבחרה (קובעת אם שדה הנתונים מוצג)
-        :param clear_data: האם לנקות את שדה הנתונים
-        :return: רשימת עדכונים לפי סדר הרכיבים ב-__build
+        מחזירה את שמות ההרשאות הדלוקות, מופרדים בפסיקים.
         """
+        names = []
+        for name, key in PERMISSIONS.items():
+            if item[key]:
+                names.append(name)
+        return ", ".join(names)
 
-        connected = client is not None and client.connected
-
-        if connected:
-            status = self.STATUS_CONNECTED.format(*client.address)
-        else:
-            status = self.STATUS_DISCONNECTED
-
-        # שדה הנתונים מוצג רק לפקודות שדורשות נתונים, ומתנקה כשהוא מוסתר
-        needs_data = command in Protocol.COMMANDS_WITH_DATA
-
-        if needs_data and not clear_data:
-            data_update = gr.update(visible=True, interactive=connected)
-        else:
-            data_update = gr.update(visible=needs_data, interactive=connected, value="")
-
-        return [
-            history,
-            status,
-            gr.update(interactive=not connected),  # ip_input
-            gr.update(interactive=not connected),  # port_input
-            gr.update(interactive=not connected),  # connect_btn
-            gr.update(interactive=connected),      # disconnect_btn
-            gr.update(interactive=connected),      # command_dropdown
-            data_update,                           # data_input
-            gr.update(interactive=connected),      # send_btn
-        ]
-
-
-    def __add(self, history: list, role: str, text: str) -> list:
+    def __do(self, request, action, data, done, content=None):
         """
-        מוסיף הודעה להיסטוריה.
-
-        :param history: ההיסטוריה הקיימת (לא משתנה)
-        :param role: ROLE_USER לבקשה או ROLE_ASSISTANT לתשובה והודעות מערכת
-        :param text: תוכן ההודעה
-        :return: היסטוריה חדשה עם ההודעה בסוף
+        מבצעת פעולה ומרעננת את המסך עם הודעת הצלחה או שגיאה.
         """
+        res = self.__send(request, action, data, content)
+        if res.status == "error":
+            return self.__view(request, res.message)
+        return self.__view(request, done)
 
-        return history + [{"role": role, "content": text}]
-
-
-    @staticmethod
-    def __describe(error: Exception) -> str:
+    # ---------- חשבון ----------
+    def __show_register(self):
         """
-        ממיר חריגה להודעה מובנת למשתמש, בלי traceback.
-
-        :param error: החריגה שנתפסה
-        :return: טקסט קצר שמסביר מה קרה
+        עוברת למסך ההרשמה.
         """
+        return gr.update(visible=False), gr.update(visible=True), ""
 
-        if isinstance(error, (TimeoutError, socket.timeout)):
-            return "Timed out waiting for the server. The connection was closed."
-
-        if isinstance(error, ConnectionRefusedError):
-            return "The server refused the connection. Is it running, and are the IP and port correct?"
-
-        if isinstance(error, socket.gaierror):
-            return "Could not resolve the server address."
-
-        if isinstance(error, ConnectionError):
-            return "The connection to the server was lost."
-
-        if isinstance(error, ProtocolError):
-            return f"The server sent an invalid reply ({error})."
-
-        if isinstance(error, ValueError):
-            return f"Invalid input: {error}"
-
-        if isinstance(error, OSError):
-            return f"Network error: {error.strerror or error}"
-
-        return f"Unexpected error: {error}"
-
-
-    def __connect(self, ip: str, port, command: str, history: list, request: gr.Request) -> list:
+    def __show_login(self):
         """
-        יוצר חיבור ל-session הנוכחי ומעדכן את התצוגה.
-        שגיאות (כתובת ריקה, פורט לא תקין, שרת לא זמין) מוצגות בהיסטוריה.
-
-        :param ip: כתובת השרת מהשדה
-        :param port: הפורט מהשדה
-        :param command: הפקודה שנבחרה
-        :param history: היסטוריית ההודעות
-        :param request: בקשת Gradio (נותנת את מזהה ה-session)
-        :return: רשימת עדכוני רכיבים
+        חוזרת למסך ההתחברות ומנקה את שדות ההרשמה.
         """
+        return gr.update(visible=True), gr.update(visible=False), "", "", "", ""
 
-        history = history or []
-        ip = (ip or "").strip()
-
-        try:
-            port_number = int(port)
-            if not 1 <= port_number <= 65535:
-                raise ValueError
-
-        except (TypeError, ValueError):
-            history = self.__add(history, self.ROLE_ASSISTANT,
-                                 "Connection failed: the port must be a number between 1 and 65535.")
-            return self.__view(history, self.__get_client(request), command, False)
-
-        if not ip:
-            history = self.__add(history, self.ROLE_ASSISTANT, "Connection failed: the server IP is empty.")
-            return self.__view(history, self.__get_client(request), command, False)
-
-        # אם כבר היה חיבור ל-session הזה, סוגרים אותו כדי לא להשאיר socket יתום
-        self.__remove_client(request)
-
-        try:
-            # החיבור עצמו יכול להימשך עד CONNECT_TIMEOUT, ולכן קורה מחוץ ל-Lock
-            client = NetworkClient(ip, port_number)
-
-        except Exception as e:
-            history = self.__add(history, self.ROLE_ASSISTANT, f"Connection failed: {self.__describe(e)}")
-            return self.__view(history, None, command, False)
-
-        with self.__lock:
-            self.__clients[request.session_hash] = client
-
-        history = self.__add(history, self.ROLE_ASSISTANT, f"Connected to {ip}:{port_number}")
-        return self.__view(history, client, command, False)
-
-
-    def __disconnect(self, command: str, history: list, request: gr.Request) -> list:
+    def __register(self, username, password, confirm, request: gr.Request):
         """
-        מנתק את ה-session הנוכחי: שולח EXIT לשרת (ניסיון בלבד) וסוגר את הלקוח.
-        sessions אחרים לא מושפעים.
-
-        :param command: הפקודה שנבחרה
-        :param history: היסטוריית ההודעות
-        :param request: בקשת Gradio (נותנת את מזהה ה-session)
-        :return: רשימת עדכוני רכיבים
+        בודקת שהסיסמאות תואמות ושולחת REGISTER.
         """
+        # בשגיאה נשארים במסך ההרשמה והשדות לא משתנים
+        stay = (gr.update(), gr.update())
+        keep = (gr.update(), gr.update(), gr.update())
 
-        history = history or []
-        client = self.__get_client(request)
+        if password != confirm:
+            return (*stay, "Passwords do not match", *keep)
 
-        if client is not None and client.connected:
-            try:
-                client.request(ProtocolMessage(NetworkClient.EXIT))
-            except Exception:
-                pass  # מנתקים בכל מקרה, גם אם השרת לא ענה
+        data = {"username": username.strip(), "password": password}
+        res = self.__send(request, "REGISTER", data)
+        if res.status == "error":
+            return (*stay, res.message, *keep)
 
-        self.__remove_client(request)
+        # הצלחה: חוזרים למסך ההתחברות
+        return (gr.update(visible=True), gr.update(visible=False),
+                "Registered successfully, you can log in", "", "", "")
 
-        history = []
-        return self.__view(history, None, command, True)
-
-
-    def __send(self, command: str, data: str, history: list, request: gr.Request) -> list:
+    def __login(self, username, password, request: gr.Request):
         """
-        בונה ProtocolMessage, שולח אותו בחיבור של ה-session ומציג את התגובה.
-
-        אחרי EXIT או שגיאת רשת (ניתוק, timeout, תשובה לא תקינה) החיבור כבר נסגר
-        על ידי NetworkClient, ולכן ה-session מוסר והתצוגה חוזרת למצב מנותק.
-        הודעה לא חוקית (ValueError) לא שולחת דבר, והחיבור נשאר פעיל.
-
-        :param command: הפקודה שנבחרה
-        :param data: הנתונים מהשדה (נשלחים רק לפקודות שדורשות נתונים)
-        :param history: היסטוריית ההודעות
-        :param request: בקשת Gradio (נותנת את מזהה ה-session)
-        :return: רשימת עדכוני רכיבים
+        שולחת LOGIN, ובהצלחה מציגה את המסך הראשי עם שם המשתמש.
         """
+        data = {"username": username.strip(), "password": password}
+        res = self.__send(request, "LOGIN", data)
 
-        history = history or []
-        client = self.__get_client(request)
+        if res.status == "error":
+            # נשארים במסך ההתחברות
+            empty_view = ("", None, None, gr.update(), None, None)
+            return (gr.update(visible=True), gr.update(visible=False), res.message, "",
+                    "", *empty_view)
 
-        if client is None or not client.connected:
-            self.__remove_client(request)
-            history = self.__add(history, self.ROLE_ASSISTANT, "Not connected to a server.")
-            return self.__view(history, None, command, False)
+        view = self.__view(request)
+        return (gr.update(visible=False), gr.update(visible=True), "", "",
+                data["username"], *view)
 
-        message_data = data if (data and command in Protocol.COMMANDS_WITH_DATA) else ""
-        request_text = f"{command} {message_data}" if message_data else command
-
-        history = self.__add(history, self.ROLE_USER, request_text)
-
-        try:
-            response = client.request(ProtocolMessage(command, message_data))
-
-        except ValueError as e:
-            history = self.__add(history, self.ROLE_ASSISTANT, f"Error: {self.__describe(e)}")
-            return self.__view(history, client, command, False)
-
-        except Exception as e:
-            history = self.__add(history, self.ROLE_ASSISTANT, f"Error: {self.__describe(e)}")
-            self.__remove_client(request)
-            return self.__view(history, None, command, False)
-
-        if response.data:
-            response_text = f"{response.command}: {response.data}"
-        else:
-            response_text = response.command
-
-        history = self.__add(history, self.ROLE_ASSISTANT, response_text)
-
-        # EXIT סוגר את החיבור, ואז מסירים את ה-session
-        if not client.connected:
-            self.__remove_client(request)
-
-        return self.__view(history, client, command, False)
-
-
-    def __on_command_change(self, command: str):
+    def __logout(self, request: gr.Request):
         """
-        מעדכן את שדה הנתונים כשסוג הפקודה משתנה: מוצג רק לפקודות שדורשות נתונים,
-        ומתנקה כשהוא מוסתר.
-
-        :param command: הפקודה שנבחרה
-        :return: עדכון לשדה הנתונים
+        שולחת LOGOUT, סוגרת את החיבור ומנקה את המסך.
         """
+        self.__send(request, "LOGOUT")
+        self.__close(request)
+        return self.__login_page("Logged out")
 
-        if command in Protocol.COMMANDS_WITH_DATA:
-            return gr.update(visible=True)
+    def __login_page(self, text):
+        """
+        מחזירה למסך ההתחברות ומנקה את כל המידע האישי מהשדות.
+        """
+        return (gr.update(visible=True), gr.update(visible=False), text,
+                "", "", "",          # שם משתמש, סיסמה, המשתמש המחובר
+                "", "", [], None,    # שם חדש, משתמש יעד, הרשאות, קובץ להעלאה
+                "", None, None, gr.update(choices=[], value=None), None, None)
 
-        return gr.update(visible=False, value="")
+    def __check_session(self, request: gr.Request):
+        """
+        רצה אחרי כל פעולה. אם החיבור נפל או שהמשתמש כבר לא מחובר, מחזירה
+        למסך ההתחברות, ואחרת לא משנה דבר.
+        """
+        res = self.__send(request, "LIST_MY_FILES")
+        if res.error_code in ("NOT_AUTHENTICATED", "CONNECTION"):
+            return self.__login_page("Disconnected, please log in again")
+        return tuple(gr.update() for _ in range(16))
 
+    # ---------- קבצים ----------
+    def __upload(self, path, request: gr.Request):
+        """
+        מעלה את הקובץ שנבחר, עד 5MiB.
+        """
+        if not path:
+            return (*self.__view(request, "No file selected"), gr.update())
+        with open(path, "rb") as f:
+            content = f.read()
+        if len(content) > Protocol.MAX_FILE_SIZE:
+            view = self.__view(request, "The file is too large (maximum 5 MiB)")
+            return (*view, gr.update())
+        # שם הקובץ הוא החלק שאחרי הלוכסן האחרון
+        filename = path.replace("\\", "/").split("/")[-1]
+        data = {"filename": filename, "folder_path": "/"}
+        res = self.__send(request, "UPLOAD_FILE", data, content)
+        if res.status == "error":
+            return (*self.__view(request, res.message), gr.update())
+        return (*self.__view(request, "File uploaded"), None)
 
-def main() -> None:
-    """נקודת הכניסה: מפעיל את ממשק ה-Gradio מקומית (בלי קישור ציבורי)."""
+    def __download(self, file_id, request: gr.Request):
+        """
+        מורידה קובץ לתיקייה זמנית חדשה, בשם בטוח.
+        """
+        if file_id is None:
+            return "No file selected", None
+        res = self.__send(request, "DOWNLOAD_FILE", {"file_id": file_id})
+        if res.status == "error":
+            return res.message, None
+        # שם בטוח: בלי תיקיות, בלי אות כונן ובלי נקודות בהתחלה
+        name = res.data["filename"].replace("\\", "/").split("/")[-1]
+        name = name.replace(":", "_").strip(". ")
+        if name == "":
+            name = "file"
 
-    GradioClientUI().launch()
+        folder = tempfile.mkdtemp()  # תיקייה זמנית חדשה
+        path = folder + "/" + name  # תיקייה ושם קובץ
+        with open(path, "wb") as f:
+            f.write(res.content or b"")
+        return "The file is ready to download", path
+
+    def __rename(self, file_id, new_name, request: gr.Request):
+        """
+        משנה את שם הקובץ שנבחר.
+        """
+        if file_id is None:
+            return self.__view(request, "No file selected")
+        data = {"file_id": file_id, "new_name": new_name.strip()}
+        return self.__do(request, "RENAME_FILE", data, "File renamed")
+
+    def __delete(self, file_id, request: gr.Request):
+        """
+        מוחקת את הקובץ שנבחר.
+        """
+        if file_id is None:
+            return self.__view(request, "No file selected")
+        return self.__do(request, "DELETE_FILE", {"file_id": file_id}, "File deleted")
+
+    # ---------- הרשאות ----------
+    def __permissions(self, file_id, request: gr.Request, message=""):
+        """
+        מציגה את ההרשאות על הקובץ שנבחר, לבעלים בלבד.
+        """
+        if file_id is None:
+            return "No file selected", None
+        res = self.__send(request, "GET_FILE_PERMISSIONS", {"file_id": file_id})
+        if res.status == "error":
+            if message:
+                return message, None
+            return res.message, None
+
+        rows = []
+        for p in res.data["permissions"]:
+            allowed = self.__permission_names(p)
+            if not allowed:
+                allowed = "View only"
+            rows.append([p["username"], allowed])
+
+        if not rows:
+            if not message:
+                message = "This file is private"
+            return message, gr.update(value=None)
+        return message, gr.update(value=rows)
+
+    def __share(self, file_id, target, chosen, request: gr.Request):
+        """
+        משתפת את הקובץ עם משתמש. הרשאת צפייה נוספת תמיד.
+        """
+        if file_id is None:
+            return "No file selected", None
+        permissions = {"can_view": True}
+        for name, key in PERMISSIONS.items():
+            permissions[key] = name in chosen
+        res = self.__send(request, "SHARE_FILE", {"file_id": file_id,
+                          "target_username": target.strip(), "permissions": permissions})
+        return self.__permissions(file_id, request, res.message or "File shared")
+
+    def __revoke(self, file_id, target, request: gr.Request):
+        """
+        מבטלת את ההרשאה של משתמש על הקובץ.
+        """
+        if file_id is None:
+            return "No file selected", None
+        res = self.__send(request, "REVOKE_PERMISSION",
+                          {"file_id": file_id, "target_username": target.strip()})
+        return self.__permissions(file_id, request, res.message or "Permission revoked")
+
+    def __refresh(self, request: gr.Request):
+        """
+        מרעננת את המסך.
+        """
+        return self.__view(request)
+
+    # ---------- בניית המסך ----------
+    def __build(self):
+        """
+        בונה את המסכים ומחברת את הכפתורים לפעולות.
+        """
+        with gr.Blocks(title="CyberVault") as MyVault:
+            gr.Markdown("# CyberVault")
+
+            auth_msg = gr.Markdown()
+
+            with gr.Column() as login_panel:
+                user = gr.Textbox(label="Username")
+                password = gr.Textbox(label="Password", type="password")
+                login_btn = gr.Button("Log in", variant="primary")
+                to_register_btn = gr.Button("Register")
+
+            with gr.Column(visible=False) as register_panel:
+                new_user = gr.Textbox(label="Username")
+                new_pass = gr.Textbox(label="Password", type="password")
+                confirm = gr.Textbox(label="Confirm password", type="password")
+                register_btn = gr.Button("Create account", variant="primary")
+                back_btn = gr.Button("Back to login")
+
+            with gr.Column(visible=False) as main_panel:
+                current_user = gr.Textbox(label="Logged in as", interactive=False)
+                message = gr.Textbox(label="Message", interactive=False)
+                files = gr.Dataframe(headers=["ID", "Name", "Folder", "Size"],
+                                     label="My files", interactive=False)
+                shared = gr.Dataframe(headers=["ID", "Name", "Owner", "Permissions"],
+                                      label="Shared with me", interactive=False)
+                upload = gr.File(label="Upload file", type="filepath")
+                upload_btn = gr.Button("Upload")
+                selected = gr.Dropdown(label="Choose a file", choices=[])
+                with gr.Tab("Actions"):
+
+                    download_btn = gr.Button("Download", variant="primary")
+                    download_file = gr.File(label="File to download", interactive=False)
+                    new_name = gr.Textbox(label="New name")
+                    rename_btn = gr.Button("Rename")
+                    delete_btn = gr.Button("Delete", variant="stop")
+                with gr.Tab("Permissions"):
+                    perms_btn = gr.Button("Show permissions")
+                    perms = gr.Dataframe(headers=["User", "Permissions"], interactive=False)
+                    target = gr.Textbox(label="Username")
+                    chosen = gr.CheckboxGroup(list(PERMISSIONS), label="In addition to view")
+                    share_btn = gr.Button("Share")
+                    revoke_btn = gr.Button("Revoke")
+                refresh_btn = gr.Button("Refresh")
+                logout_btn = gr.Button("Log out")
+
+            view = [message, files, shared, selected, perms, download_file]
+            auth = [login_panel, main_panel, auth_msg, password, current_user, *view]
+            reset = [login_panel, main_panel, auth_msg, user, password, current_user,
+                     new_name, target, chosen, upload, *view]
+            register_page = [login_panel, register_panel, auth_msg, new_user, new_pass, confirm]
+            to_register_btn.click(self.__show_register, None,
+                                  [login_panel, register_panel, auth_msg])
+            back_btn.click(self.__show_login, None, register_page)
+            register_btn.click(self.__register, [new_user, new_pass, confirm], register_page)
+            login_btn.click(self.__login, [user, password], auth)
+            logout_btn.click(self.__logout, None, reset)
+            # הקובץ נשלח רק בלחיצה על הכפתור
+            upload_btn.click(self.__upload, upload, [*view, upload]).then(
+                self.__check_session, None, reset)
+            download_btn.click(self.__download, selected, [message, download_file]).then(
+                self.__check_session, None, reset)
+            rename_btn.click(self.__rename, [selected, new_name], view).then(
+                self.__check_session, None, reset)
+            delete_btn.click(self.__delete, selected, view).then(
+                self.__check_session, None, reset)
+            perms_btn.click(self.__permissions, selected, [message, perms]).then(
+                self.__check_session, None, reset)
+            share_btn.click(self.__share, [selected, target, chosen], [message, perms]).then(
+                self.__check_session, None, reset)
+            revoke_btn.click(self.__revoke, [selected, target], [message, perms]).then(
+                self.__check_session, None, reset)
+            refresh_btn.click(self.__refresh, None, view).then(
+                self.__check_session, None, reset)
+            MyVault.unload(self.__close)
+        return MyVault
 
 
 if __name__ == "__main__":
-    main()
+    GradioClientUI().launch()

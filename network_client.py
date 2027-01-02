@@ -6,14 +6,9 @@ from protocol import Protocol, ProtocolMessage, ProtocolError
 
 class NetworkClient:
     """
-    לקוח TCP לשימוש חוזר, גם ממסוף (run) וגם מה-UI (request).
-
-    מתחבר לשרת בבנאי ושומר את מצב החיבור. כל בקשה נשלחת ונענית תחת Lock
-    כדי שבקשות מכמה threads לא יתערבבו על אותו חיבור.
-    אחרי שגיאה, timeout או EXIT החיבור נסגר ולא משתמשים בו שוב.
+    לקוח TCP לשימוש חוזר, ממסוף (run) וגם מה-UI (request). כל בקשה נשלחת ונענית
+    תחת lock, ואחרי שגיאה, timeout או EXIT החיבור נסגר ולא משתמשים בו שוב.
     """
-
-
     # קבועים
     CONNECT_TIMEOUT: int = 5     # כמה שניות מחכים להתחברות לשרת
     REPLY_TIMEOUT: int = 10      # כמה שניות מחכים לתשובה מהשרת
@@ -21,53 +16,38 @@ class NetworkClient:
     DEFAULT_PORT = 8000
     EXIT = "EXIT"
 
-
     def __init__(self, ip: str = DEFAULT_IP, port: int = DEFAULT_PORT) -> None:
         """
-        יוצר את ה-socket ומתחבר לשרת.
-
-        :param ip: כתובת השרת
-        :param port: הפורט של השרת
-        :raises OSError: אם ההתחברות נכשלה או שנגמר הזמן (ה-socket נסגר לפני כן)
+        יוצרת את ה-socket ומתחברת לשרת. OSError אם ההתחברות נכשלה או שנגמר הזמן,
+        וה-socket נסגר לפני כן.
         """
-
         self.__lock: Lock = Lock()
         self.__sock: socket.socket = socket.socket()
         self.__connected: bool = False
-        self.__address: tuple = (ip, port)
+        self.address: tuple = (ip, port)
 
         try:
             self.__sock.settimeout(self.CONNECT_TIMEOUT)
-            self.__sock.connect(self.__address)
+            self.__sock.connect(self.address)
             self.__connected = True
 
         except OSError:
             self.close()
             raise
 
-
     @property
     def connected(self) -> bool:
-        """האם החיבור לשרת פעיל, לקריאה בלבד."""
-
+        """
+        האם החיבור לשרת פעיל, לקריאה בלבד.
+        """
         return self.__connected
-
 
     def request(self, message: ProtocolMessage) -> ProtocolMessage:
         """
-        שולח הודעה לשרת ומחכה לתשובה, תחת Lock.
-
-        אם הייתה שגיאה או timeout החיבור נסגר, כי אי אפשר לדעת מה מצב הזרם
-        ולכן לא שולחים בו בקשה חדשה. גם אחרי EXIT החיבור נסגר.
-
-        :param message: ההודעה לשליחה
-        :return: תשובת השרת
-        :raises ConnectionError: אם הלקוח לא מחובר או שהשרת סגר את החיבור
-        :raises TimeoutError: אם התשובה לא הגיעה תוך REPLY_TIMEOUT שניות
-        :raises ProtocolError: אם התשובה אינה הודעה תקינה
-        :raises ValueError: אם ההודעה גדולה מדי (לא נשלח דבר והחיבור נשאר תקין)
+        שולחת בקשה ומחזירה את תשובת השרת, תחת lock. TimeoutError, ConnectionError או
+        ProtocolError סוגרים את החיבור. ValueError אם ההודעה גדולה מדי, ואז לא נשלח
+        דבר והחיבור נשאר תקין.
         """
-
         with self.__lock:
             if not self.__connected:
                 raise ConnectionError("The client isn't connected")
@@ -75,21 +55,20 @@ class NetworkClient:
             try:
                 self.__sock.settimeout(self.REPLY_TIMEOUT)
 
-                Protocol.send(self.__sock, message)
-
                 try:
-                    response = Protocol.receive(self.__sock)
+                    Protocol.send(self.__sock, message)
 
-                except ValueError as err:
-                    # אורך לא חוקי בכותרת: לא ידוע כמה בתים נשארו בזרם, החיבור לא אמין
-                    self._close_unlocked()
-                    raise ProtocolError(str(err)) from err
+                except ProtocolError as err:
+                    # ההודעה גדולה מדי ולא נשלח כלום, לכן החיבור נשאר תקין
+                    raise ValueError(str(err)) from err
+
+                response = Protocol.receive(self.__sock)
 
                 if response is None:
                     self._close_unlocked()
                     raise ConnectionError("The server closed the connection")
 
-                if message.command == self.EXIT:
+                if message.action == self.EXIT:
                     self._close_unlocked()
 
                 return response
@@ -102,20 +81,17 @@ class NetworkClient:
                 self._close_unlocked()
                 raise
 
-
     def close(self) -> None:
-        """סוגר את ה-socket ומסמן שהחיבור כבר לא פעיל. בטוחה לקריאה חוזרת."""
-
+        """
+        סוגרת את ה-socket ומסמנת שהחיבור לא פעיל. בטוחה לקריאה חוזרת.
+        """
         with self.__lock:
             self._close_unlocked()
 
-
     def _close_unlocked(self) -> None:
         """
-        סגירה בפועל, ללא נעילה (לשימוש פנימי כשה-Lock כבר מוחזק).
-        מטפלת ב-OSError כדי שסגירה לא תפיל את הלקוח.
+        הסגירה בפועל, ללא נעילה, כשה-lock כבר מוחזק. OSError לא מפיל את הלקוח.
         """
-
         self.__connected = False
 
         try:
@@ -128,28 +104,29 @@ class NetworkClient:
         except OSError:
             pass
 
-
     def run(self) -> None:
         """
-        ממשק מסוף: קורא פקודות מהמשתמש בלולאה עד EXIT או ניתוק.
-
-        משתמש בחיבור שנוצר בבנאי ושולח דרך request, כך שמסוף ו-UI
-        משתמשים באותה לוגיקה. בסוף סוגר את החיבור.
+        ממשק מסוף לבדיקות: קורא פקודות בפורמט ACTION|value|value עד EXIT או ניתוק,
+        ובסוף סוגר את החיבור.
         """
-
         try:
             while self.__connected:
                 line = input("Enter command:\n> ")
 
                 try:
-                    message = ProtocolMessage.from_user_input(line)
+                    message = self._parse_input(line)
 
                 except ValueError as e:
                     print(f"Invalid input: {e}")
                     continue
 
                 try:
-                    print(self.request(message))
+                    response = self.request(message)
+
+                    if response.status == "error":
+                        print(f"{response.error_code}: {response.message}")
+                    else:
+                        print(response.data)
 
                 except ValueError as e:  # הודעה גדולה מדי, החיבור תקין
                     print(f"Invalid input: {e}")
@@ -163,7 +140,46 @@ class NetworkClient:
         finally:
             self.close()
 
+    def _parse_input(self, line: str) -> ProtocolMessage:
+        """
+        הופכת שורה כמו LOGIN|daniel|demo לבקשה, לפי Protocol.REQUEST_FIELDS.
+        ValueError אם הפקודה לא מוכרת, אם מספר הערכים שגוי, או אם היא דורשת קובץ
+        או מילון הרשאות ולכן זמינה רק דרך ה-UI.
+        """
+        action, *values = line.split("|")
+        action = action.strip().upper()
+        fields = Protocol.REQUEST_FIELDS.get(action)
+
+        if fields is None:
+            raise ValueError("unknown command")
+
+        if action in ("UPLOAD_FILE", "DOWNLOAD_FILE", "SHARE_FILE"):
+            raise ValueError("this command is available only in the UI")
+
+        if len(values) != len(fields):
+            raise ValueError(f"expected {action}|{'|'.join(fields)}")
+
+        data = dict(zip(fields, values))
+
+        if "file_id" in data:
+            data["file_id"] = int(data["file_id"])
+
+        return ProtocolMessage.request(action, data)
+
+
+def main() -> None:
+    """
+    נקודת הכניסה ללקוח המסוף: מתחברת לשרת ברירת המחדל ומפעילה את run.
+    """
+    try:
+        client = NetworkClient()
+
+    except OSError as e:
+        print(f"Could not connect to the server: {e}")
+        return
+
+    client.run()
+
 
 if __name__ == "__main__":
-    client = NetworkClient()
-    client.run()
+    main()
