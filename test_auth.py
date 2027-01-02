@@ -102,3 +102,5 @@ def test_13_logout():
     assert manager.get_user_id("conn-1") is None
     assert manager.get_user_id("conn-2") == bob_id
     print("✓ Test 13 passed")
+
+
